@@ -93,7 +93,7 @@ impl Instance {
                 let _ = CloseHandle(handle);
                 return Err(Error::new(
                     HRESULT(0x800700B7u32 as i32),
-                    "AudioBridge est deja ouvert dans cette session Windows",
+                    "AudioBridge est deja ouvert dans cette session Windows : son icone est dans la zone de notification, pres de l'horloge (fleche ^ si elle est masquee). Le quitter avant d'ouvrir la console.",
                 ));
             }
             Ok(Self(handle))

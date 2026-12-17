@@ -19,9 +19,20 @@ fn run() -> Result<(), String> {
     }
     app::run()
 }
+/// True when this console exists only for us (launched by double-click):
+/// it then disappears with the process, before an error can be read.
+fn console_closes_with_us() -> bool {
+    let mut processes = [0u32; 2];
+    // SAFETY: the buffer is valid for its length; the count is only compared.
+    unsafe { windows::Win32::System::Console::GetConsoleProcessList(&mut processes) == 1 }
+}
 fn main() {
     if let Err(e) = run() {
         eprintln!("Erreur : {e}");
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) && console_closes_with_us() {
+            eprintln!("Appuyer sur Entree pour fermer.");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
         std::process::exit(1);
     }
 }

@@ -236,7 +236,9 @@ mod native {
                 None,
                 PCWSTR(text.as_ptr()),
                 w!("Audio Bridge"),
-                MB_OK | MB_ICONERROR,
+                // No owner window: force it in front, or it can open unnoticed
+                // behind the window that launched AudioBridge.
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
             );
         }
     }
@@ -470,6 +472,9 @@ mod native {
         INTENTS.with(|i| {
             i.take();
         });
+        // Claim the single instance before showing anything, so a second launch
+        // reports "already open" without flashing a duplicate tray icon.
+        let backend = Rc::new(app::spawn_worker()?);
         let icon = embedded_icon()?;
         let instance = unsafe { GetModuleHandleW(None).map_err(|e| e.to_string())? };
         let class = w!("AudioBridge.NativeTray.03");
@@ -526,7 +531,6 @@ mod native {
             return Err("RegisterWindowMessageW(TaskbarCreated) a échoué".into());
         }
         TASKBAR_CREATED.store(taskbar, std::sync::atomic::Ordering::Relaxed);
-        let backend = Rc::new(app::spawn_worker()?);
         let _session_end = SessionEndHook::install(&backend);
         backend
             .commands
