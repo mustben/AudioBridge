@@ -46,5 +46,8 @@ pub fn save() -> Result<PathBuf, String> {
         writeln!(file, "{stamp} {line}").map_err(|e| e.to_string())?;
     }
     file.flush().map_err(|e| e.to_string())?;
+    drop(file);
+    // Retention is best effort: a report already written must still be delivered.
+    let _ = crate::logging::prune_diagnostics(&root, Some(&path));
     Ok(path)
 }

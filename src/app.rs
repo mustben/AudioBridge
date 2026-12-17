@@ -20,8 +20,19 @@ struct Log {
     console: bool,
     message: String,
     error: Option<String>,
+    /// The pending `error` concerns one command only (validation, inventory,
+    /// diagnostic, local logs), not the connection: it is cleared by the next command.
+    error_transient: bool,
 }
 impl Log {
+    fn fail(&mut self, error: String) {
+        self.error = Some(error);
+        self.error_transient = false;
+    }
+    fn fail_once(&mut self, error: String) {
+        self.error = Some(error);
+        self.error_transient = true;
+    }
     fn new() -> Result<Self, String> {
         Self::create(false)
     }
@@ -56,6 +67,7 @@ impl Log {
             console,
             message: String::new(),
             error: cleanup_error,
+            error_transient: true,
         })
     }
     fn note(&mut self, text: &str) {
@@ -72,7 +84,10 @@ impl Log {
         }
         if let Err(e) = crate::logging::append(&self.file, &format!("{stamp} {text}"), false) {
             self.log_failed = true;
-            self.error = Some(format!("Journal indisponible : {e}"));
+            // Never hide a pending connection error behind a local logging failure.
+            if self.error.is_none() {
+                self.fail_once(format!("Journal indisponible : {e}"));
+            }
             if self.console {
                 eprintln!("Journal indisponible : {e}");
             }
@@ -88,6 +103,10 @@ impl Drop for Log {
     }
 }
 
+/// A connection observed open this long earns a fresh recovery budget, so that
+/// occasional drops over a long session are not capped at three in total.
+const STABLE_RESET: Duration = Duration::from_secs(60);
+
 struct App {
     devices: Vec<Device>,
     connected: bool,
@@ -96,6 +115,9 @@ struct App {
     policy: Policy,
     recovery: Recovery,
     active_error: Option<String>,
+    /// Last command-scoped error; shown until the next command, never sticky.
+    command_error: Option<String>,
+    stable_since: Option<Instant>,
     state_failures: u8,
     close_blocked: bool,
     automatic: bool,
@@ -120,7 +142,10 @@ impl App {
             wanted: self.policy.wanted,
             retry_pending: self.retry_at.is_some(),
             session_owned: self.session.0.is_some(),
-            error: self.active_error.clone(),
+            error: self
+                .command_error
+                .clone()
+                .or_else(|| self.active_error.clone()),
             busy,
             auto_recovery: self.automatic,
             message: self.log.message.clone(),
@@ -128,11 +153,17 @@ impl App {
     }
     fn flush_error(&mut self, events: &EventSender) {
         if let Some(error) = self.log.error.take() {
-            self.active_error = Some(error.clone());
+            if std::mem::take(&mut self.log.error_transient) {
+                self.command_error = Some(error.clone());
+            } else {
+                self.active_error = Some(error.clone());
+            }
             let _ = events.send(BackendEvent::Error(error));
         }
     }
     fn backend_command(&mut self, command: BackendCommand, events: &EventSender) -> bool {
+        // A new command supersedes the previous command's own error.
+        self.command_error = None;
         self.snapshot(true, events);
         let mut running = true;
         match command {
@@ -142,13 +173,13 @@ impl App {
                     self.log.note("Inventaire actualise");
                 }
                 Err(e) => {
-                    self.log.error = Some(format!("Enumeration impossible : {e}"));
+                    self.log.fail_once(format!("Enumeration impossible : {e}"));
                 }
             },
             BackendCommand::Connect(id) => {
                 if let Some(device) = self.devices.iter().find(|d| d.id == id).cloned() {
                     if self.session.0.is_some() {
-                        self.log.error = Some(
+                        self.log.fail_once(
                             "Session existante : deconnecter avant de changer d'appareil.".into(),
                         );
                     } else {
@@ -157,8 +188,8 @@ impl App {
                         self.connect();
                     }
                 } else {
-                    self.log.error =
-                        Some("Appareil absent de l'inventaire. Actualiser la liste.".into());
+                    self.log
+                        .fail_once("Appareil absent de l'inventaire. Actualiser la liste.".into());
                 }
             }
             BackendCommand::Disconnect => {
@@ -166,7 +197,7 @@ impl App {
             }
             BackendCommand::Repair => {
                 if self.target.is_none() {
-                    self.log.error = Some(
+                    self.log.fail_once(
                         "Aucun appareil selectionne. Actualiser puis choisir un appareil.".into(),
                     );
                 } else {
@@ -183,7 +214,7 @@ impl App {
                     });
                     self.log.note("Rapport audio enregistre");
                 }
-                Err(e) => self.log.error = Some(e),
+                Err(e) => self.log.fail_once(e),
             },
             BackendCommand::Quit => {
                 self.release(true);
@@ -200,6 +231,7 @@ impl App {
 
     fn release(&mut self, voluntary: bool) -> bool {
         self.retry_at = None;
+        self.stable_since = None;
         self.close_blocked = false;
         self.connected = false;
         self.state_failures = 0;
@@ -213,7 +245,7 @@ impl App {
             self.log.note(&format!(
                 "Fermeture en echec : {e}. Aucune nouvelle session ne sera creee."
             ));
-            self.log.error = Some(self.log.message.clone());
+            self.log.fail(self.log.message.clone());
             return false;
         }
         if voluntary {
@@ -258,6 +290,7 @@ impl App {
         ) {
             Ok(()) => {
                 self.connected = true;
+                self.stable_since = Some(Instant::now());
                 self.state_failures = 0;
                 self.active_error = None;
                 self.log.note(
@@ -267,7 +300,7 @@ impl App {
             Err(e) => {
                 self.policy.busy = false;
                 self.log.note(&format!("Echec de connexion : {e}"));
-                self.log.error = Some(self.log.message.clone());
+                self.log.fail(self.log.message.clone());
                 if self.release(false) {
                     self.schedule();
                 }
@@ -326,7 +359,7 @@ impl App {
             ["auto", "on"] => {
                 self.automatic = true;
                 self.log.note(
-                    "Recuperation automatique : activee (3 essais maximum par demande utilisateur)",
+                    "Recuperation automatique : activee (3 essais maximum, renouveles apres 60 s de connexion stable)",
                 );
                 if self.session.0.is_none() && self.retry_at.is_none() {
                     self.schedule();
@@ -394,6 +427,10 @@ impl App {
             Ok(State::Opened) => {
                 self.state_failures = 0;
                 self.connected = true;
+                let since = *self.stable_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= STABLE_RESET {
+                    self.recovery.reset();
+                }
                 // Only a state-read error is resolved by a successful observation.
                 if self
                     .active_error
@@ -416,6 +453,8 @@ impl App {
             }
             other => {
                 self.connected = false;
+                // An unreadable state interrupts the stability window.
+                self.stable_since = None;
                 let detail = match other {
                     Err(error) => error,
                     Ok(state) => format!("etat inconnu {}", state.0),
@@ -428,7 +467,7 @@ impl App {
                 {
                     let error = format!("Etat Windows indisponible : {detail}");
                     self.log.note(&error);
-                    self.log.error = Some(error.clone());
+                    self.log.fail(error.clone());
                     self.active_error = Some(error);
                 }
                 if count_failure {
@@ -463,6 +502,8 @@ pub fn spawn_worker() -> Result<BackendHandle, String> {
                     policy: Policy::default(),
                     recovery: Recovery::default(),
                     active_error: None,
+                    command_error: None,
+                    stable_since: None,
                     state_failures: 0,
                     close_blocked: false,
                     automatic: false,
@@ -556,6 +597,8 @@ pub fn run() -> Result<(), String> {
         policy: Policy::default(),
         recovery: Recovery::default(),
         active_error: None,
+        command_error: None,
+        stable_since: None,
         state_failures: 0,
         close_blocked: false,
         automatic: false,
@@ -862,6 +905,55 @@ mod backend_tests {
         assert!(!app.policy.wanted);
         assert!(app.retry_at.is_none());
     }
+    #[test]
+    fn command_error_clears_on_next_command_without_hiding_connection_error() {
+        let mut app = test_app();
+        let (tx, rx) = event_channel();
+        let last_error = |rx: &crate::protocol::EventReceiver| {
+            rx.try_iter()
+                .filter_map(|e| match e {
+                    BackendEvent::Snapshot(s) => Some(s.error),
+                    _ => None,
+                })
+                .last()
+                .unwrap()
+        };
+        // A validation failure is reported, then superseded by the next command.
+        app.backend_command(BackendCommand::Repair, &tx);
+        assert!(last_error(&rx).is_some_and(|e| e.contains("Aucun appareil")));
+        app.backend_command(BackendCommand::SetAuto(false), &tx);
+        assert_eq!(last_error(&rx), None, "command error must not stick");
+        // A connection error survives unrelated command failures and successes.
+        app.active_error = Some("Echec de connexion".into());
+        app.backend_command(BackendCommand::Repair, &tx);
+        assert!(last_error(&rx).is_some_and(|e| e.contains("Aucun appareil")));
+        app.backend_command(BackendCommand::SetAuto(false), &tx);
+        assert_eq!(last_error(&rx).as_deref(), Some("Echec de connexion"));
+    }
+    #[test]
+    fn stable_connection_renews_recovery_budget_only_after_window() {
+        use windows::Media::Audio::AudioPlaybackConnectionState as State;
+        for (stable_for, renewed) in [
+            (Duration::ZERO, false),
+            (STABLE_RESET + Duration::from_secs(1), true),
+        ] {
+            let mut app = test_app();
+            app.policy.begin();
+            while app.recovery.next_delay().is_some() {}
+            app.stable_since = Some(
+                Instant::now()
+                    .checked_sub(stable_for)
+                    .expect("monotonic clock older than test window"),
+            );
+            app.apply_state(Ok(State::Opened), true);
+            assert_eq!(app.recovery.next_delay().is_some(), renewed);
+        }
+        // An unreadable state restarts the stability window.
+        let mut app = test_app();
+        app.stable_since = Instant::now().checked_sub(STABLE_RESET * 2);
+        app.apply_state(Err("read failed".into()), false);
+        assert!(app.stable_since.is_none());
+    }
     fn test_app() -> App {
         let (tx, _) = mpsc::channel();
         App {
@@ -872,6 +964,8 @@ mod backend_tests {
             policy: Policy::default(),
             recovery: Recovery::default(),
             active_error: None,
+            command_error: None,
+            stable_since: None,
             state_failures: 0,
             close_blocked: false,
             automatic: false,
@@ -898,6 +992,7 @@ mod backend_tests {
                     console: false,
                     message: String::new(),
                     error: None,
+                    error_transient: false,
                 }
             },
         }
@@ -933,6 +1028,8 @@ mod diagnostic_tests {
             policy: Policy::default(),
             recovery: Recovery::default(),
             active_error: None,
+            command_error: None,
+            stable_since: None,
             state_failures: 0,
             close_blocked: false,
             automatic: false,
@@ -948,6 +1045,7 @@ mod diagnostic_tests {
                 console: false,
                 message: String::new(),
                 error: None,
+                error_transient: false,
             },
         };
         assert!(app.command("diagnose"));
