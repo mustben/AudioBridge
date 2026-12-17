@@ -7,6 +7,24 @@ use std::{
 pub const MAX_BYTES: u64 = 1024 * 1024;
 const SESSION_FILES: usize = 5;
 
+/// Local folder for logs and diagnostic reports, shared by every binary.
+/// Falls back to the temporary folder when `LOCALAPPDATA` is absent, so that
+/// the tray, its worker and the console never disagree on where logs live.
+pub fn log_root() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("AudioBridgeRust")
+        .join("logs")
+}
+
+/// The single previous segment kept next to a rotated log: `<name>.1`.
+pub fn previous_segment(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
 /// Reserve one slot for the active session, which must never be pruned.
 /// With no active session, all five slots are available for retained logs.
 pub fn prune_sessions(root: &Path, active: Option<&Path>) -> io::Result<()> {
@@ -78,15 +96,22 @@ fn prune_owned(root: &Path, prefix: &str, suffix: &str, active: Option<&Path>) -
         if index < keep && bytes <= MAX_BYTES {
             continue;
         }
-        if let Err(e) = fs::remove_file(path) {
-            first_error.get_or_insert(e);
+        // A retired log takes its previous segment with it.
+        for file in [previous_segment(&path), path] {
+            match fs::remove_file(file) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    first_error.get_or_insert(e);
+                }
+                _ => (),
+            }
         }
     }
     first_error.map_or(Ok(()), Err)
 }
 
-/// A session keeps its newest segment; tray keeps one previous segment as well.
-/// Oversized individual entries are truncated at a UTF-8 boundary.
+/// With `backup`, a full log keeps one previous segment (`<name>.1`); without
+/// it, the log restarts empty. Oversized individual entries are truncated at a
+/// UTF-8 boundary.
 pub fn append(path: &Path, text: &str, backup: bool) -> io::Result<()> {
     let mut end = text.len().min(MAX_BYTES as usize - 1);
     while !text.is_char_boundary(end) {
@@ -94,13 +119,12 @@ pub fn append(path: &Path, text: &str, backup: bool) -> io::Result<()> {
     }
     let bytes = end as u64 + 1;
     let current_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let previous = path.with_extension("log.1");
+    let previous = previous_segment(path);
     if backup && fs::metadata(&previous).is_ok_and(|m| m.len() > MAX_BYTES) {
         fs::remove_file(&previous)?;
     }
     if current_bytes + bytes > MAX_BYTES {
         if backup {
-            let previous = path.with_extension("log.1");
             match fs::remove_file(&previous) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -181,6 +205,39 @@ mod tests {
         assert!(root.join("diagnostic-4-7.txt").exists());
         assert!(!root.join("diagnostic-3-7.txt").exists());
         assert_eq!(fs::read_to_string(foreign).unwrap(), "preserve");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn full_session_log_keeps_previous_segment_and_retention_removes_both() {
+        let root = std::env::temp_dir().join(format!(
+            "ab-session-segment-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let oldest = session_path(&root, 0, 7);
+        append(&oldest, "earlier history", true).unwrap();
+        append(&oldest, &"x".repeat(MAX_BYTES as usize), true).unwrap();
+        append(&oldest, "latest", true).unwrap();
+        assert_eq!(fs::read_to_string(&oldest).unwrap(), "latest\n");
+        assert_eq!(previous_segment(&oldest), root.join("session-0-7.log.1"));
+        assert!(
+            fs::metadata(previous_segment(&oldest)).unwrap().len() <= MAX_BYTES,
+            "previous segment is bounded"
+        );
+        for n in 1..=5 {
+            fs::write(session_path(&root, n, 7), "session").unwrap();
+        }
+        prune_sessions(&root, None).unwrap();
+        assert!(!oldest.exists());
+        assert!(
+            !previous_segment(&oldest).exists(),
+            "segment must not outlive its session"
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 5);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

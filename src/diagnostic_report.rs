@@ -29,8 +29,7 @@ pub fn standalone() -> Result<(), String> {
 /// Saves a read-only report; caller owns the Windows apartment.
 pub fn save() -> Result<PathBuf, String> {
     let lines = lines()?;
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA absent")?)
-        .join("AudioBridgeRust/logs");
+    let root = crate::logging::log_root();
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

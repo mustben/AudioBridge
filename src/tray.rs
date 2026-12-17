@@ -212,11 +212,7 @@ mod native {
         s.encode_utf16().chain(Some(0)).collect()
     }
     fn logs() -> PathBuf {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("AudioBridgeRust")
-            .join("logs")
+        audio_bridge::logging::log_root()
     }
     fn log(s: &str) {
         let dir = logs();

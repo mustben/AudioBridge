@@ -106,6 +106,57 @@ impl Drop for Instance {
     }
 }
 
+/// Console interruption (Ctrl+C, Ctrl+Break, closing the console window).
+/// The handler runs on a system thread: it only raises a flag for the owner
+/// loop, then waits a bounded time for the owner to release the session,
+/// because Windows ends the process as soon as a close handler returns.
+pub mod console_stop {
+    use std::{
+        sync::{
+            Condvar, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+    use windows::Win32::{
+        Foundation::{BOOL, FALSE, TRUE},
+        System::Console::{
+            CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
+        },
+    };
+    /// Under the ~5 s Windows allows a console close handler.
+    const WAIT: Duration = Duration::from_secs(4);
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    static STOPPED: Mutex<bool> = Mutex::new(false);
+    static DONE: Condvar = Condvar::new();
+
+    unsafe extern "system" fn handler(kind: u32) -> BOOL {
+        if ![CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT].contains(&kind) {
+            return FALSE;
+        }
+        REQUESTED.store(true, Ordering::SeqCst);
+        if let Ok(stopped) = STOPPED.lock() {
+            let _ = DONE.wait_timeout_while(stopped, WAIT, |stopped| !*stopped);
+        }
+        TRUE
+    }
+    /// Installs the handler for this process; the default handler stays as fallback.
+    pub fn install() -> windows::core::Result<()> {
+        // SAFETY: `handler` is a 'static function that only touches statics.
+        unsafe { SetConsoleCtrlHandler(Some(handler), true) }
+    }
+    pub fn requested() -> bool {
+        REQUESTED.load(Ordering::SeqCst)
+    }
+    /// Called once the owner has released (or failed to release) the session.
+    pub fn finished() {
+        if let Ok(mut stopped) = STOPPED.lock() {
+            *stopped = true;
+        }
+        DONE.notify_all();
+    }
+}
+
 #[derive(Debug)]
 pub struct Notice {
     pub generation: u64,
@@ -114,6 +165,8 @@ pub struct Notice {
 pub struct Session {
     connection: AudioPlaybackConnection,
     token: Option<windows::Foundation::EventRegistrationToken>,
+    /// Set once Windows confirmed the close, so Drop does not close again.
+    closed: bool,
 }
 impl Session {
     pub fn create(
@@ -126,6 +179,7 @@ impl Session {
         let mut session = Self {
             connection,
             token: None,
+            closed: false,
         };
         session.token = Some(session.connection.StateChanged(&TypedEventHandler::new(
             move |sender: &Option<AudioPlaybackConnection>, _| {
@@ -164,15 +218,23 @@ impl Session {
     pub fn state(&self) -> Result<windows::Media::Audio::AudioPlaybackConnectionState> {
         self.connection.State()
     }
+    /// Idempotent: after one confirmed close, later calls (including Drop)
+    /// do not call into Windows again. A failed close can be retried.
     pub fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
         if let Some(token) = self.token.take() {
             let _ = self.connection.RemoveStateChanged(token);
         }
-        self.connection.Close()
+        self.connection.Close()?;
+        self.closed = true;
+        Ok(())
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        // Only a session whose explicit close failed or never ran reaches Windows here.
         let _ = self.close();
     }
 }

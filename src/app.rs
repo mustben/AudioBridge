@@ -37,10 +37,7 @@ impl Log {
         Self::create(false)
     }
     fn create(console: bool) -> Result<Self, String> {
-        let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA absent")?)
-            .join("AudioBridgeRust")
-            .join("logs");
-        Self::create_in(root, console)
+        Self::create_in(crate::logging::log_root(), console)
     }
     fn create_in(root: PathBuf, console: bool) -> Result<Self, String> {
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
@@ -82,7 +79,8 @@ impl Log {
         if self.log_failed {
             return;
         }
-        if let Err(e) = crate::logging::append(&self.file, &format!("{stamp} {text}"), false) {
+        // Keep one previous segment so a long session does not lose its history.
+        if let Err(e) = crate::logging::append(&self.file, &format!("{stamp} {text}"), true) {
             self.log_failed = true;
             // Never hide a pending connection error behind a local logging failure.
             if self.error.is_none() {
@@ -607,6 +605,10 @@ pub fn run() -> Result<(), String> {
         log: Log::create(true)?,
     };
     print!("{}", crate::HELP);
+    if let Err(e) = platform::console_stop::install() {
+        app.log
+            .note(&format!("Interruption Ctrl+C non interceptee : {e}"));
+    }
     app.log
         .note("Pret. Taper list puis connect N. Recuperation automatique desactivee.");
     std::thread::spawn(move || {
@@ -623,6 +625,11 @@ pub fn run() -> Result<(), String> {
     });
     let mut next_poll = Instant::now();
     'console: loop {
+        if platform::console_stop::requested() {
+            app.log
+                .note("Interruption console : fermeture de la session");
+            break;
+        }
         // User commands take precedence over pending automatic recovery.
         match input_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(command) => {
@@ -649,10 +656,15 @@ pub fn run() -> Result<(), String> {
             app.connect();
         }
     }
-    if !app.release(true) {
+    let released = app.release(true);
+    if released {
+        app.log.note("Arret propre");
+    }
+    // Lets a pending console close handler return, now that Windows may end us.
+    platform::console_stop::finished();
+    if !released {
         return Err("La fermeture Windows a echoue ; arret du processus.".into());
     }
-    app.log.note("Arret propre");
     Ok(())
 }
 
