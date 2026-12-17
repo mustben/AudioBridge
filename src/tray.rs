@@ -1,4 +1,8 @@
-use audio_bridge::protocol::{BackendCommand, BackendSnapshot};
+use audio_bridge::protocol::{BackendCommand, BackendEvent, BackendSnapshot, EventReceiver};
+use std::{
+    sync::mpsc::{RecvTimeoutError, Sender},
+    time::{Duration, Instant},
+};
 
 pub fn run() {
     native::run();
@@ -26,6 +30,25 @@ fn route(id: u32, s: &BackendSnapshot, closing: bool) -> Option<BackendCommand> 
             .get((id - 100) as usize)
             .map(|d| BackendCommand::Connect(d.id.clone())),
         _ => None,
+    }
+}
+
+/// Asks the worker to release the Bluetooth session and waits, at most
+/// `timeout`, for it to stop. A worker that is already gone counts as stopped.
+/// Bounded so that neither quitting nor a Windows session end can hang.
+fn stop_backend(
+    commands: &Sender<BackendCommand>,
+    events: &EventReceiver,
+    timeout: Duration,
+) -> bool {
+    let _ = commands.send(BackendCommand::Quit);
+    let deadline = Instant::now() + timeout;
+    loop {
+        match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(BackendEvent::Stopped) | Err(RecvTimeoutError::Disconnected) => return true,
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => return false,
+        }
     }
 }
 
@@ -128,12 +151,8 @@ fn notepad_command(
 
 mod native {
     use super::*;
-    use audio_bridge::{app, protocol::BackendEvent};
-    use std::{
-        path::PathBuf,
-        sync::mpsc::TryRecvError,
-        time::{Duration, Instant},
-    };
+    use audio_bridge::{app, protocol::BackendHandle};
+    use std::{path::PathBuf, rc::Rc, sync::mpsc::TryRecvError};
     use windows::{
         Win32::{
             Foundation::*,
@@ -145,6 +164,33 @@ mod native {
     thread_local! {
         // One tray window per UI thread; never borrowed across a Win32 call.
         static INTENTS: ControlIntents = ControlIntents::default();
+        // Taken out before running, so it is never borrowed across a Win32 call.
+        static SESSION_END: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+    /// Windows may terminate the process as soon as WM_ENDSESSION returns, and
+    /// shows "this app is preventing shutdown" after about five seconds.
+    const END_SESSION_WAIT: Duration = Duration::from_secs(4);
+    const QUIT_WAIT: Duration = Duration::from_secs(10);
+    /// Clears the session-end hook so the backend handle it shares is released.
+    struct SessionEndHook;
+    impl SessionEndHook {
+        fn install(backend: &Rc<BackendHandle>) -> Self {
+            let backend = Rc::clone(backend);
+            SESSION_END.with(|hook| {
+                hook.set(Some(Box::new(move || {
+                    let stopped =
+                        stop_backend(&backend.commands, &backend.events, END_SESSION_WAIT);
+                    log(&format!("WM_ENDSESSION worker_stopped={stopped}"));
+                })))
+            });
+            Self
+        }
+    }
+    impl Drop for SessionEndHook {
+        fn drop(&mut self) {
+            SESSION_END.with(|hook| drop(hook.take()));
+        }
     }
     fn system_directory() -> Result<String, String> {
         let mut buffer = vec![0u16; 32768];
@@ -251,6 +297,18 @@ mod native {
             if msg == CALLBACK {
                 if let Err(e) = PostMessageW(hwnd, WM_APP + 4, wp, lp) {
                     log(&format!("Tray callback PostMessageW: {e}"));
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_ENDSESSION {
+                // wParam is FALSE when another application cancelled the shutdown.
+                if wp.0 != 0 {
+                    // Release the Bluetooth session now: the process may not survive
+                    // this handler, so it cannot wait for the main loop.
+                    if let Some(end) = SESSION_END.with(|hook| hook.take()) {
+                        end();
+                    }
+                    PostQuitMessage(0);
                 }
                 return LRESULT(0);
             }
@@ -472,7 +530,8 @@ mod native {
             return Err("RegisterWindowMessageW(TaskbarCreated) a échoué".into());
         }
         TASKBAR_CREATED.store(taskbar, std::sync::atomic::Ordering::Relaxed);
-        let backend = app::spawn_worker()?;
+        let backend = Rc::new(app::spawn_worker()?);
+        let _session_end = SessionEndHook::install(&backend);
         backend
             .commands
             .send(BackendCommand::Refresh)
@@ -492,21 +551,14 @@ mod native {
             let result = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
             if result == -1 {
                 log("GetMessageW failed; requesting graceful worker shutdown");
-                let _ = backend.commands.send(BackendCommand::Quit);
-                while let Ok(ev) = backend.events.recv() {
-                    if matches!(ev, BackendEvent::Stopped) {
-                        break;
-                    }
-                }
+                let stopped = stop_backend(&backend.commands, &backend.events, QUIT_WAIT);
+                log(&format!("GetMessageW failure worker_stopped={stopped}"));
                 return Err("GetMessageW a échoué".into());
             }
             if result == 0 {
-                let _ = backend.commands.send(BackendCommand::Quit);
-                while let Ok(ev) = backend.events.recv() {
-                    if matches!(ev, BackendEvent::Stopped) {
-                        break;
-                    }
-                }
+                // WM_QUIT, posted after a Windows session end; normally already stopped.
+                let stopped = stop_backend(&backend.commands, &backend.events, QUIT_WAIT);
+                log(&format!("WM_QUIT worker_stopped={stopped}"));
                 break;
             }
             unsafe {
@@ -784,6 +836,33 @@ mod tests {
         assert!(notepad_command(|| Ok("relative".into()), r"C:\report.txt").is_err());
         assert!(notepad_command(|| Err("API failure".into()), r"C:\report.txt").is_err());
         assert!(notepad_command(|| Ok(r"C:\Windows".into()), "C:\\bad\".txt").is_err());
+    }
+    #[test]
+    fn stopping_backend_waits_for_stop_and_is_bounded() {
+        use audio_bridge::protocol::event_channel;
+        let (commands, input) = std::sync::mpsc::channel();
+        let (events, output) = event_channel();
+        let worker = std::thread::spawn(move || {
+            assert_eq!(input.recv().unwrap(), BackendCommand::Quit);
+            events
+                .send(BackendEvent::Snapshot(BackendSnapshot::default()))
+                .unwrap();
+            events.send(BackendEvent::Stopped).unwrap();
+        });
+        assert!(stop_backend(&commands, &output, Duration::from_secs(5)));
+        worker.join().unwrap();
+        // Already stopped (e.g. WM_QUIT after a session end): immediate success.
+        assert!(stop_backend(&commands, &output, Duration::from_secs(5)));
+        // A worker that never answers cannot hang the UI thread.
+        let (commands, _input) = std::sync::mpsc::channel();
+        let (_events, output) = event_channel();
+        let started = Instant::now();
+        assert!(!stop_backend(
+            &commands,
+            &output,
+            Duration::from_millis(200)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
     #[test]
     fn quit_is_available_while_busy() {
